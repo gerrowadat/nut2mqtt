@@ -1,10 +1,12 @@
 package upsc
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
 	channels "github.com/gerrowadat/nut2mqtt/internal/channels"
+	control "github.com/gerrowadat/nut2mqtt/internal/control"
 )
 
 var GetKeyValueFromListLine = getKeyValueFromListLine
@@ -316,4 +318,93 @@ func TestGetVarDiff(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stubUPSDClient struct {
+	host      string
+	port      int
+	responses map[string]string
+	errs      map[string]error
+}
+
+func (s *stubUPSDClient) Host() string { return s.host }
+func (s *stubUPSDClient) Port() int    { return s.port }
+func (s *stubUPSDClient) Request(cmd string) (string, error) {
+	if err, ok := s.errs[cmd]; ok {
+		return "", err
+	}
+	return s.responses[cmd], nil
+}
+
+func Test_pollUPSHost(t *testing.T) {
+	runPoll := func(clients ...UPSDClientIf) (gotUPS []*channels.UPSInfo, gotControl []*channels.ControlMessage) {
+		c := control.NewController("bridge", 0)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for _, client := range clients {
+				pollUPSHost(&c, client)
+			}
+		}()
+		for {
+			select {
+			case u := <-c.Channels().Ups:
+				gotUPS = append(gotUPS, u)
+			case msg := <-c.Channels().Control:
+				gotControl = append(gotControl, msg)
+			case <-done:
+				return gotUPS, gotControl
+			}
+		}
+	}
+
+	t.Run("GetUPSesErrorDoesNotShutdownAndContinuesToNextHost", func(t *testing.T) {
+		dead := &stubUPSDClient{
+			host: "dead-host",
+			port: 3493,
+			errs: map[string]error{"LIST UPS": errors.New("connection refused")},
+		}
+		healthy := &stubUPSDClient{
+			host: "healthy-host",
+			port: 3493,
+			responses: map[string]string{
+				"LIST UPS":      "BEGIN LIST UPS\nUPS main \"Main UPS\"\nEND LIST UPS\n",
+				"LIST VAR main": "BEGIN LIST VAR main\nVAR main battery.charge \"100\"\nEND LIST VAR main\n",
+			},
+		}
+
+		gotUPS, gotControl := runPoll(dead, healthy)
+		if len(gotControl) != 0 {
+			t.Fatalf("expected no control messages, got %+v", gotControl)
+		}
+		if len(gotUPS) != 1 || gotUPS[0].Name != "main" || gotUPS[0].Host != "healthy-host" {
+			t.Fatalf("expected only healthy-host/main, got %+v", gotUPS)
+		}
+		if gotUPS[0].Vars["battery.charge"] != "100" {
+			t.Fatalf("expected battery.charge=100, got %v", gotUPS[0].Vars)
+		}
+	})
+
+	t.Run("GetVarsErrorDoesNotShutdownAndSkipsFailedUPS", func(t *testing.T) {
+		client := &stubUPSDClient{
+			host: "host1",
+			port: 3493,
+			responses: map[string]string{
+				"LIST UPS":         "BEGIN LIST UPS\nUPS eaton5p \"Eaton\"\nUPS apc \"APC\"\nEND LIST UPS\n",
+				"LIST VAR eaton5p": "ERR DRIVER-NOT-CONNECTED\n",
+				"LIST VAR apc":     "BEGIN LIST VAR apc\nVAR apc ups.status \"OL\"\nEND LIST VAR apc\n",
+			},
+		}
+
+		gotUPS, gotControl := runPoll(client)
+		if len(gotControl) != 0 {
+			t.Fatalf("expected no control messages, got %+v", gotControl)
+		}
+		if len(gotUPS) != 1 || gotUPS[0].Name != "apc" {
+			t.Fatalf("expected only apc to be emitted, got %+v", gotUPS)
+		}
+		if gotUPS[0].Vars["ups.status"] != "OL" {
+			t.Fatalf("expected ups.status=OL, got %v", gotUPS[0].Vars)
+		}
+	})
 }

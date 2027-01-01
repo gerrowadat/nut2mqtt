@@ -75,21 +75,26 @@ func (ups_hosts *UPSHosts) UPSInfoProducer(c *control.Controller, poll_interval 
 	}
 	for {
 		for _, upsd_c := range ups_hosts.Hosts {
-			upses, err := GetUPSes(upsd_c)
-			if err != nil {
-				c.Shutdown("Error getting UPSes: %v", err)
-			}
-			for _, u := range upses {
-				c.MetricRegistry().Metrics().UPSScrapesCount.Inc()
-				//GetUpdatedVars(upsd_c, u)
-				u.Vars, err = GetVars(upsd_c, u)
-				if err != nil {
-					c.Shutdown("Error getting vars for %v: %v", u.Name, err)
-				}
-				c.Channels().Ups <- u
-			}
+			pollUPSHost(c, upsd_c)
 		}
 		time.Sleep(poll_interval * time.Second)
+	}
+}
+
+func pollUPSHost(c *control.Controller, upsd_c UPSDClientIf) {
+	upses, err := GetUPSes(upsd_c)
+	if err != nil {
+		log.Printf("Error getting UPSes from %v:%v: %v", upsd_c.Host(), upsd_c.Port(), err)
+		return
+	}
+	for _, u := range upses {
+		c.MetricRegistry().Metrics().UPSScrapesCount.Inc()
+		u.Vars, err = GetVars(upsd_c, u)
+		if err != nil {
+			log.Printf("Error getting vars for %v on %v:%v: %v", u.Name, upsd_c.Host(), upsd_c.Port(), err)
+			continue
+		}
+		c.Channels().Ups <- u
 	}
 }
 
